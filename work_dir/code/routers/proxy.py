@@ -395,6 +395,7 @@ def _patch_waf_token_domain(body: bytes, new_domain: str) -> bytes:
     return body
 
 
+
 def _regional_referer_context(request: Request) -> tuple[str, str] | None:
     """Возвращает (зону, исходный path/query) регионального Referer шлюза."""
     referer = request.headers.get("referer", "")
