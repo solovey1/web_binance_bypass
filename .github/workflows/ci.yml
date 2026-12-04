@@ -2,7 +2,7 @@ name: Deploy
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   workflow_dispatch:
 
 jobs:
@@ -13,7 +13,7 @@ jobs:
       - name: Pull & restart
         working-directory: /home/docker/sumsub_bot/web_binance_bypass
         run: |
-          git pull --ff-only origin main
+          git pull --ff-only origin master
           docker compose up -d --build --remove-orphans
           docker compose restart
           docker image prune -f
