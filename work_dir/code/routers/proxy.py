@@ -47,8 +47,20 @@ def _make_egress_client(proxy):
 
 UPSTREAM_HTTP_HOST = "www.binance.com"
 
-# Любой домен Binance (apex и поддомены), опционально с явным портом
-BINANCE_NETLOC_RE = re.compile(r"^(?:[a-z0-9-]+\.)*binance\.com(?::\d+)?$", re.IGNORECASE)
+BINANCE_ZONES = ("com", "tr", "th", "jp", "com.au", "bh")
+BINANCE_DOMAIN_PATTERN = rf"binance\.(?:{'|'.join(re.escape(zone) for zone in BINANCE_ZONES)})"
+BINANCE_MAIN_HOSTS = {
+    f"{prefix}binance.{zone}"
+    for zone in BINANCE_ZONES
+    for prefix in ("", "www.")
+}
+BINANCE_ACCOUNT_HOSTS = {f"accounts.binance.{zone}" for zone in BINANCE_ZONES}
+
+# Любой поддерживаемый домен Binance (apex и поддомены), опционально с явным портом
+BINANCE_NETLOC_RE = re.compile(
+    rf"^(?:[a-z0-9-]+\.)*{BINANCE_DOMAIN_PATTERN}(?::\d+)?$",
+    re.IGNORECASE,
+)
 UPSTREAM_HTTP_URL = f"https://{UPSTREAM_HTTP_HOST}"
 UPSTREAM_WS_HOST = "stream.binance.com"
 UPSTREAM_WS_URL = f"wss://{UPSTREAM_WS_HOST}:9443/ws"
@@ -63,40 +75,40 @@ WAF_HOST_RE = re.compile(
 )
 
 # Хосты, доступные через base64 path-префикс шлюза (b64(host) как первый
-# сегмент пути). Помимо WAF-сервисов — поддомены binance.com (напр.,
+# сегмент пути). Помимо WAF-сервисов — поддерживаемые домены Binance (напр.,
 # accounts.binance.com с KYC-виджетом в iframe) и CDN binance: их /static/
 # отдаёт 403 для Referer вне binance, а в заблокированных регионах прямой
 # выход может быть недоступен вообще — уводим всё через шлюз.
 PROXY_HOST_RE = re.compile(
     r"^(?:"
     r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:token\.awswaf\.com|waf\.a2z\.org\.cn|waf\.aws\.a2z\.eu)"
-    r"|(?:[a-z0-9-]+\.)*binance\.com"
+    rf"|(?:[a-z0-9-]+\.)*{BINANCE_DOMAIN_PATTERN}"
     r"|(?:bin|public)\.bnbstatic\.com"
     r")$",
     re.IGNORECASE,
 )
 
 # Абсолютные URL хостов, которые нужно переписывать через шлюз в
-# HTML/JS/CSS/JSON ответах: WAF-токен-сервисы, binance.com
-# (apex+поддомены) и CDN bnbstatic.
-# Абсолютные URL хостов, которые нужно переписывать через шлюз в
-# HTML/JS/CSS/JSON ответах. Паттерны разбиты по семействам хостов и
+# HTML/JS/CSS/JSON ответах: WAF-токен-сервисы, поддерживаемые домены
+# Binance (apex+поддомены) и CDN bnbstatic. Паттерны разбиты по семействам хостов и
 # применяются ТОЛЬКО если хост реально есть в теле (см. _rewrite_waf_urls):
 # на больших JS-бандлах это ~40x быстрее единой большой alternation.
 BINANCE_URL_RE = re.compile(
-    r"(?:(\w+):)?//((?:[a-z0-9-]+\.)*binance\.com)(?::\d+)?([^\s\"'<>\\]*)",
+    rf"(?:(\w+):)?//((?:[a-z0-9-]+\.)*{BINANCE_DOMAIN_PATTERN})"
+    rf"(?::\d+)?(?=[/\?#\s\"'<>\\]|$)([^\s\"'<>\\]*)",
     re.IGNORECASE,
 )
 BNBST_URL_RE = re.compile(
     r"(?:(\w+):)?//((?:bin|public)\.bnbstatic\.com)(?::\d+)?([^\s\"'<>\\]*)",
     re.IGNORECASE,
 )
+ROOT_RELATIVE_URL_RE = re.compile(r"(?P<quote>[\"'])/(?!/)(?P<rest>[^\s\"'<>\\]*)")
 # Скрытый iframe KYC-SPA: хост собирается как
-# "accounts." + последние два лейбла location.hostname (такого домена
+# "accounts." + последние 2–3 лейбла location.hostname (такого домена
 # не существует) — фиксируем его на b64-маршрут шлюза.
 SWITCH_IFRAME_RE = re.compile(
     r'"accounts\."\.concat\(\s*window\.location\.hostname\s*\.split\("\."\)\s*'
-    r"\.slice\(-2\)\s*\.join\(\"\.\"\)\s*\)"
+    r"\.slice\(-[23]\)\s*\.join\(\"\.\"\)\s*\)"
 )
 # Полный абсолютный URL WAF-токен-сервиса: хост + path/query, как он
 # записан в HTML/JS (заканчивается кавычкой, пробелом или < >).
@@ -108,8 +120,7 @@ WAF_URL_RE = re.compile(
 )
 
 # KYC-only: допустимые upstream-адреса шлюза (default-deny).
-# Зеркало служит только KYC-флоу — всё остальное на binance.com
-# (трейдинг, депозиты и т.п.) не проксируется.
+# Зеркало служит только KYC-флоу — трейдинг, депозиты и т.п. не проксируются.
 ALLOWED_STATIC_HOSTS = {"bin.bnbstatic.com", "public.bnbstatic.com"}
 KYC_PAGE_RE = re.compile(r"^/[a-z0-9-]+/kyc-center", re.IGNORECASE)
 LOGIN_PAGE_RE = re.compile(r"^/[a-z0-9-]+/(?:login|register)", re.IGNORECASE)
@@ -117,24 +128,33 @@ LOGIN_PAGE_RE = re.compile(r"^/[a-z0-9-]+/(?:login|register)", re.IGNORECASE)
 FVIDEO_PAGE_RE = re.compile(r"^/fvideo/", re.IGNORECASE)
 
 
+def _binance_zone(host: str | None) -> str | None:
+    """Возвращает поддерживаемую зону Binance для host, либо None."""
+    host = (host or "").lower()
+    for zone in BINANCE_ZONES:
+        if host == f"binance.{zone}" or host.endswith(f".binance.{zone}"):
+            return zone
+    return None
+
+
 def _upstream_allowed(upstream_host: str, upstream_path: str) -> bool:
     """Разрешено ли проксировать указанный upstream (host, path).
 
     - WAF-токен-сервисы: челлендж (challenge.js/inputs/mp_verify).
     - CDN bnbstatic (bin/public): статика и i18n SPA.
-    - accounts.binance.com: только /login (скрытый iframe синхронизации
-      сессии KYC-виджета).
-    - www.binance.com: только KYC-страница, login/register, /fvideo/
-      (liveness report) и /bapi/ API, которые она использует.
+    - accounts.binance.<поддерживаемая зона>: только /login (скрытый iframe
+      синхронизации сессии KYC-виджета).
+    - www.binance.<поддерживаемая зона>: только KYC-страница, login/register,
+      /fvideo/ (liveness report) и /bapi/ API, которые она использует.
     """
     host = upstream_host.lower()
     if WAF_HOST_RE.match(host):
         return True
     if host in ALLOWED_STATIC_HOSTS:
         return True
-    if host == "accounts.binance.com":
+    if host in BINANCE_ACCOUNT_HOSTS:
         return bool(LOGIN_PAGE_RE.match(upstream_path))
-    if host in (UPSTREAM_HTTP_HOST, "binance.com"):
+    if host in BINANCE_MAIN_HOSTS:
         return (
             bool(KYC_PAGE_RE.match(upstream_path))
             or bool(LOGIN_PAGE_RE.match(upstream_path))
@@ -173,16 +193,27 @@ def _proxy_origin(request: Request) -> str:
     return f"{scheme}://{host}"
 
 
-def _rewrite_location(location: str, request: Request) -> str:
+def _rewrite_location(
+    location: str,
+    request: Request,
+    upstream_host: str = UPSTREAM_HTTP_HOST,
+) -> str:
     """Переписывает заголовки редиректов Location на домен прокси-шлюза."""
     if not location:
         return location
     try:
         p = urlparse(location)
+        if not p.netloc and p.path.startswith("/") and _binance_zone(upstream_host) not in (None, "com"):
+            path = f"/{_waf_host_encode(upstream_host)}{p.path}"
+            return urlunparse(("", "", path, p.params, p.query, p.fragment))
         if p.scheme and p.netloc and BINANCE_NETLOC_RE.match(p.netloc):
             host = request.headers.get("host", request.url.netloc)
             sch = request.headers.get("x-forwarded-proto", "https").split(",")[0].strip()
-            return urlunparse((sch, host, p.path, p.params, p.query, p.fragment))
+            location_host = p.hostname.lower()
+            path = p.path
+            if _binance_zone(location_host) != "com":
+                path = f"/{_waf_host_encode(location_host)}{path}"
+            return urlunparse((sch, host, path, p.params, p.query, p.fragment))
         if p.scheme == "https" and p.netloc and WAF_HOST_RE.match(p.netloc):
             host = request.headers.get("host", request.url.netloc)
             return urlunparse(("https", host, f"/{_waf_host_encode(p.netloc)}{p.path}", p.params, p.query, p.fragment))
@@ -215,8 +246,12 @@ def _waf_host_decode(segment: str) -> str | None:
     return host if PROXY_HOST_RE.match(host) else None
 
 
-def _rewrite_waf_urls(text: str, proxy_host: str) -> str:
-    """Перенаправляет абсолютные ссылки на управляемые хосты через шлюз.
+def _rewrite_waf_urls(
+    text: str,
+    proxy_host: str,
+    upstream_host: str = UPSTREAM_HTTP_HOST,
+) -> str:
+    """Перенаправляет ссылки на управляемые хосты через шлюз.
 
     - WAF-токен-сервис: challenge.js определяет префикс endpoints
       (inputs/mp_verify) по своему URL, если его src не принадлежит
@@ -225,15 +260,16 @@ def _rewrite_waf_urls(text: str, proxy_host: str) -> str:
       на «голые» пути (напр., /challenge.js) с egress-IP, но игнорирует
       неизвестные query-параметры.
     - www.binance.com → корень шлюза (upstream по умолчанию).
-    - Остальные binance-поддомены (accounts и т.п.) и CDN bnbstatic →
-      base64 path-префикс: bin.bnbstatic.com/static отдаёт 403 для
+    - Региональные и остальные binance-поддомены (accounts и т.п.), а также
+      root-relative URL и CDN bnbstatic → base64 path-префикс: bin.bnbstatic.com/static отдаёт 403 для
       Referer вне binance, а прямой выход недоступен в заблокированных
       регионах — все ресурсы должны ходить через шлюз, чтобы URL страницы
       оставался на домене шлюза.
     """
 
     out = text
-    if "binance.com" in out:
+    upstream_zone = _binance_zone(upstream_host)
+    if "binance." in out.lower():
 
         def _sub_bn(m: re.Match) -> str:
             scheme, host, rest = m.group(1), m.group(2), m.group(3) or ""
@@ -268,9 +304,16 @@ def _rewrite_waf_urls(text: str, proxy_host: str) -> str:
             return url
 
         out = WAF_URL_RE.sub(_sub_waf, out)
+    if upstream_zone not in (None, "com"):
+        encoded_host = _waf_host_encode(upstream_host)
+        out = ROOT_RELATIVE_URL_RE.sub(
+            lambda m: f"{m.group('quote')}/{encoded_host}/{m.group('rest')}",
+            out,
+        )
     if "switch/callback" in out:
+        accounts_host = f"accounts.binance.{upstream_zone or 'com'}"
         out = SWITCH_IFRAME_RE.sub(
-            '"' + proxy_host.rstrip("/") + "/" + _waf_host_encode("accounts.binance.com") + '"',
+            '"' + proxy_host.rstrip("/") + "/" + _waf_host_encode(accounts_host) + '"',
             out,
         )
     return out
@@ -300,12 +343,16 @@ async def current_proxy_ip(request: Request):
         return Response(content=f"Gateway Error: {e}", status_code=502)
 
 
-def _rewrite_query_proxy_host(query: str, proxy_host: str) -> str:
+def _rewrite_query_proxy_host(
+    query: str,
+    proxy_host: str,
+    upstream_host: str = UPSTREAM_HTTP_HOST,
+) -> str:
     """Переписать хост прокси в параметрах запроса (напр. requestLink).
 
     SPA отправляет бэкенду URL текущей страницы (requestLink=...) — со стороны
-    бэкенда это должна быть ссылка binance.com, иначе compliance-эндпоинты
-    отвечают 403. Формат значения — host[:port]/path без схемы (как на
+    бэкенда это должна быть ссылка на выбранный основной домен Binance, иначе
+    compliance-эндпоинты отвечают 403. Формат значения — host[:port]/path без схемы (как на
     настоящей странице binance), хост может быть в raw или %-encoded форме.
     """
     if not query or not proxy_host:
@@ -316,10 +363,11 @@ def _rewrite_query_proxy_host(query: str, proxy_host: str) -> str:
         variants += [host + ":" + port, host + "%3A" + port]
     else:
         variants.append(host)
+    replacement_host = f"www.binance.{_binance_zone(upstream_host) or 'com'}"
     out = query
     for v in variants:
         if v in out:
-            out = out.replace(v, UPSTREAM_HTTP_HOST)
+            out = out.replace(v, replacement_host)
     return out
 
 
@@ -345,6 +393,24 @@ def _patch_waf_token_domain(body: bytes, new_domain: str) -> bytes:
     except Exception:
         logger.exception("Не удалось переписать domain в mp_verify теле")
     return body
+
+
+def _regional_referer_context(request: Request) -> tuple[str, str] | None:
+    """Возвращает (зону, исходный path/query) регионального Referer шлюза."""
+    referer = request.headers.get("referer", "")
+    ref = urlparse(referer) if referer else None
+    if not ref or ref.hostname != request.url.hostname:
+        return None
+    path = ref.path or "/"
+    first_segment = path.lstrip("/").split("/", 1)[0]
+    referer_host = _waf_host_decode(first_segment)
+    zone = _binance_zone(referer_host)
+    if zone in (None, "com"):
+        return None
+    upstream_path = path[len(first_segment) + 1:] or "/"
+    if ref.query:
+        upstream_path += f"?{ref.query}"
+    return zone, upstream_path
 
 
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
@@ -381,10 +447,10 @@ async def proxy_http(path: str, request: Request):
             status_code=403,
         )
 
-    if not waf_host and query:
+    if query and upstream_host in BINANCE_MAIN_HOSTS:
         # SPA шлёт бэкенду ссылку текущей страницы (requestLink и т.п.) —
-        # для бэкенда это должна быть ссылка binance.com, а не хост прокси
-        query = _rewrite_query_proxy_host(query, proxy_host)
+        # для бэкенда это должна быть ссылка Binance, а не хост прокси.
+        query = _rewrite_query_proxy_host(query, proxy_host, upstream_host)
 
     origin_url = f"https://{upstream_host}"
     target_url = origin_url + upstream_path + (f"?{query}" if query else "")
@@ -412,32 +478,42 @@ async def proxy_http(path: str, request: Request):
         if k.lower() not in HOP_BY_HOP_HEADERS
         and k.lower() not in ("user-agent", "origin", "referer")
     }
+    upstream_zone = _binance_zone(upstream_host)
+    referer_context = (
+        _regional_referer_context(request)
+        if WAF_HOST_RE.match(upstream_host)
+        else None
+    )
+    security_zone = upstream_zone or (referer_context[0] if referer_context else None) or "com"
+    security_origin = f"https://www.binance.{security_zone}"
     headers["Host"] = upstream_host
-    headers["Origin"] = UPSTREAM_HTTP_URL
-    if waf_host:
-        # WAF-сервису показываем referer со стороны защищённого домена
+    headers["Origin"] = security_origin
+    if upstream_zone not in (None, "com"):
+        headers["Referer"] = f"{security_origin}{upstream_path}"
+    elif referer_context:
+        headers["Referer"] = f"{security_origin}{referer_context[1]}"
+    elif waf_host:
+        # WAF-сервису показываем referer со стороны защищённого домена.
         referer = request.headers.get("referer", "")
         ref = urlparse(referer) if referer else None
         if ref and ref.hostname and ref.hostname == request.url.hostname:
             ref_query = f"?{ref.query}" if ref.query else ""
-            headers["Referer"] = f"{UPSTREAM_HTTP_URL}{ref.path or '/'}{ref_query}"
+            headers["Referer"] = f"{security_origin}{ref.path or '/'}{ref_query}"
         else:
-            headers["Referer"] = f"{UPSTREAM_HTTP_URL}/"
+            headers["Referer"] = f"{security_origin}/"
     else:
-        headers["Referer"] = f"{UPSTREAM_HTTP_URL}/{path}"
+        headers["Referer"] = f"{security_origin}/{path}"
 
     body = await request.body()
 
-    # Токен должен быть привязан к домену цели (см. _patch_waf_token_domain).
-    # binance.com — корневой домен protection pack: валиден для всех
-    # поддоменов (www.binance.com, accounts.binance.com, ...).
+    # Токен должен быть привязан к корневому домену protection pack цели.
     if (
         waf_host
         and "mp_verify" in upstream_path
         and request.method == "POST"
         and isinstance(body, (bytes, bytearray))
     ):
-        body = _patch_waf_token_domain(bytes(body), "binance.com")
+        body = _patch_waf_token_domain(bytes(body), f"binance.{security_zone}")
 
     try:
         async with _make_egress_client(http_proxy) as client:
@@ -477,7 +553,8 @@ async def proxy_http(path: str, request: Request):
         # Быстрый pre-filter: если в теле нет управляемых хостов —
         # decode/regex не нужны вообще (большинство JS/CSS/JSON).
         if (
-            b"binance" in content
+            upstream_zone not in (None, "com")
+            or b"binance" in content
             or b"bnbstatic" in content
             or b"awswaf" in content
             or b"a2z" in content
@@ -485,7 +562,7 @@ async def proxy_http(path: str, request: Request):
         ):
             try:
                 text = content.decode("utf-8", errors="replace")
-                text = _rewrite_waf_urls(text, proxy_host)
+                text = _rewrite_waf_urls(text, proxy_host, upstream_host)
                 content = text.encode("utf-8")
             except Exception:
                 logger.exception("Upstream URL rewrite error")
@@ -496,7 +573,11 @@ async def proxy_http(path: str, request: Request):
             status_code=upstream_resp.status_code,
             headers=passthrough_headers
         )
-        resp.headers["Location"] = _rewrite_location(upstream_resp.headers.get("location", ""), request)
+        resp.headers["Location"] = _rewrite_location(
+            upstream_resp.headers.get("location", ""),
+            request,
+            upstream_host,
+        )
     else:
         resp = Response(
             content=content,
